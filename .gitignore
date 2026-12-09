@@ -1,0 +1,14 @@
+# R session files
+.Rhistory
+.RData
+.Rproj.user/
+.Ruserdata
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+
+# renv (only if you do the extra credit deployment)
+renv/library/
+renv/staging/
