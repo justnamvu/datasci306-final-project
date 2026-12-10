@@ -631,15 +631,15 @@ ui <- dashboardPage(
         # Charts 4 & 5
         fluidRow(
           box(
-            title = "Chart 4: TODO (e.g., Dumbbell Range Plot or Horizontal Bar Chart)",
+            title = "Chart 4: Does Concentration Pay? (Bubble Chart)",
             status = "primary", solidHeader = TRUE, width = 6,
-            plotOutput("chart_4", height = 330),
+            plotOutput("chart_4", height = 400),
             p(tags$b("Insight: "), "TODO: Write your plain-English insight for Chart 4.", style = "margin-top: 8px; color: #4a5568;")
           ),
           box(
-            title = "Chart 5: TODO (e.g., Scatter / Bubble Plot or State Density)",
+            title = "Chart 5: Metro Pay Premium (Diverging Bar Chart)",
             status = "primary", solidHeader = TRUE, width = 6,
-            plotOutput("chart_5", height = 330),
+            plotOutput("chart_5", height = 400),
             p(tags$b("Insight: "), "TODO: Write your plain-English insight for Chart 5.", style = "margin-top: 8px; color: #4a5568;")
           )
         ),
@@ -647,9 +647,9 @@ ui <- dashboardPage(
         # Chart 6
         fluidRow(
           box(
-            title = "Chart 6: TODO (e.g., Choropleth Map, Treemap, or Beeswarm Plot)",
+            title = "Chart 6: Entry-Level vs. Senior Pay by Metro (Dumbbell Plot)",
             status = "primary", solidHeader = TRUE, width = 12,
-            plotOutput("chart_6", height = 340),
+            plotOutput("chart_6", height = 420),
             p(tags$b("Insight: "), "TODO: Write your plain-English insight for Chart 6.", style = "margin-top: 8px; color: #4a5568;")
           )
         )
@@ -807,9 +807,109 @@ server <- function(input, output, session) {
   output$chart_1 <- renderPlot({ placeholder_plot("TODO: Add Chart 1 (e.g., Violin + Boxplot + Weighted Mean)") }, res = 96)
   output$chart_2 <- renderPlot({ placeholder_plot("TODO: Add Chart 2 (e.g., Indexed Line or Histogram + Density)") }, res = 96)
   output$chart_3 <- renderPlot({ placeholder_plot("TODO: Add Chart 3 (e.g., Calendar Heatmap or Faceted Small Multiples)") }, res = 96)
-  output$chart_4 <- renderPlot({ placeholder_plot(paste0(selected_occ_title(), ": ", nrow(msa_filtered()), " metros")) }, res = 96)
-  output$chart_5 <- renderPlot({ placeholder_plot("TODO: Add Chart 5 (e.g., Scatter / Bubble Plot or State Density)") }, res = 96)
-  output$chart_6 <- renderPlot({ placeholder_plot("TODO: Add Chart 6 (e.g., Choropleth Map, Treemap, or Beeswarm Plot)") }, res = 96)
+
+  # --- CHART 4 (Nam): Bubble - location quotient vs. median pay ----------------
+  output$chart_4 <- renderPlot({
+    d <- msa_filtered() |>
+      left_join(select(state_lookup, state_abbr, region), by = c("prim_state" = "state_abbr"))
+    validate(need(nrow(d) >= 5, "Too few metros (fewer than 5) for this occupation - pick another."))
+
+    nat_med <- d$a_median_nat[1]
+    lab_d <- d |> slice_max(a_median, n = 4) # label only the 4 top-paying metros
+
+    ggplot(d, aes(x = loc_quotient, y = a_median)) +
+      { if (!is.na(nat_med)) geom_hline(yintercept = nat_med, linetype = "dashed", color = "#4a5568") } +
+      geom_point(aes(size = tot_emp, fill = region), shape = 21, color = "white", alpha = 0.8, stroke = 0.4) +
+      geom_text(data = lab_d, aes(label = metro_short), size = 3.1, vjust = -1.1,
+                check_overlap = TRUE, color = "#1f2328") +
+      scale_x_log10(breaks = c(0.1, 0.25, 0.5, 1, 2, 4, 8), labels = label_number(accuracy = 0.01, drop0trailing = TRUE),
+                    expand = expansion(mult = c(0.05, 0.12))) +
+      scale_y_continuous(labels = label_dollar(scale = 1e-3, suffix = "K"),
+                         expand = expansion(mult = c(0.05, 0.15))) +
+      scale_size_area(max_size = 11, guide = "none") +
+      scale_fill_manual(values = c(Northeast = "#0072B2", Midwest = "#009E73",
+                                   South = "#E69F00", West = "#CC79A7"), name = "Region") +
+      guides(fill = guide_legend(override.aes = list(size = 4))) +
+      labs(
+        title = paste0(selected_occ_title(), ": Concentration vs. Pay"),
+        subtitle = paste0(nrow(d), " metros; bubble size = workers; dashed line = U.S. median"),
+        x = "Location quotient (log scale; 1 = U.S. average concentration)",
+        y = "Annual median wage (USD)",
+        caption = "Source: U.S. Bureau of Labor Statistics, OEWS May 2024."
+      ) +
+      theme_bls() +
+      theme(legend.margin = margin(0, 0, 0, 0))
+  }, res = 96)
+
+  # --- CHART 5 (Nam): Diverging bar - Metro Pay Premium ------------------------
+  output$chart_5 <- renderPlot({
+    d <- msa_filtered() |> filter(!is.na(premium_pct))
+    validate(need(nrow(d) >= 5,
+                  "No national median for this occupation (top-coded by BLS), so the premium cannot be computed."))
+
+    n_side <- min(6, floor(nrow(d) / 2))
+    top_bottom <- bind_rows(
+      slice_max(d, premium_pct, n = n_side, with_ties = FALSE),
+      slice_min(d, premium_pct, n = n_side, with_ties = FALSE)
+    ) |>
+      distinct(area, .keep_all = TRUE) |>
+      mutate(direction = if_else(premium_pct >= 0, "Pays above U.S. median", "Pays below U.S. median"),
+             metro_short = fct_reorder(metro_short, premium_pct))
+
+    ggplot(top_bottom, aes(x = premium_pct, y = metro_short, fill = direction)) +
+      geom_col(width = 0.7) +
+      geom_vline(xintercept = 0, color = "#1f2328") +
+      geom_text(aes(label = sprintf("%+.0f%%", premium_pct),
+                    hjust = if_else(premium_pct >= 0, -0.15, 1.15)), size = 3.1) +
+      scale_x_continuous(labels = function(x) paste0(x, "%"),
+                         expand = expansion(mult = 0.18)) +
+      scale_fill_manual(values = c("Pays above U.S. median" = "#0072B2",
+                                   "Pays below U.S. median" = "#E69F00"), name = NULL) +
+      labs(
+        title = paste0(selected_occ_title(), ": Metro Pay Premium"),
+        subtitle = paste0("Top & bottom ", n_side, " of ", nrow(d), " metros; U.S. median = ",
+                          dollar(d$a_median_nat[1])),
+        x = "Premium vs. U.S. median (%)",
+        y = NULL,
+        caption = "Premium = 100 x (metro median - U.S. median) / U.S. median.\nSource: U.S. Bureau of Labor Statistics, OEWS May 2024."
+      ) +
+      theme_bls()
+  }, res = 96)
+
+  # --- CHART 6 (Nam): Dumbbell - entry (p10) to senior (p90) pay -----------------
+  output$chart_6 <- renderPlot({
+    all_d <- msa_filtered()
+    d <- all_d |>
+      filter(!is.na(a_pct10), !is.na(a_pct90)) |>
+      slice_max(tot_emp, n = 12, with_ties = FALSE) |>
+      mutate(metro_short = fct_reorder(metro_short, a_median))
+    validate(need(nrow(d) >= 3, "Too few metros with published 10th and 90th percentile pay for this occupation."))
+    n_topcoded <- sum(is.na(all_d$a_pct90))
+
+    long <- d |>
+      select(metro_short, `10th percentile` = a_pct10, Median = a_median, `90th percentile` = a_pct90) |>
+      pivot_longer(-metro_short, names_to = "Pay level", values_to = "wage") |>
+      mutate(`Pay level` = factor(`Pay level`, levels = c("10th percentile", "Median", "90th percentile")))
+
+    ggplot(d, aes(y = metro_short)) +
+      geom_segment(aes(x = a_pct10, xend = a_pct90, yend = metro_short),
+                   linewidth = 2.2, color = "#cbd5e1", lineend = "round") +
+      geom_point(data = long, aes(x = wage, color = `Pay level`), size = 3.2) +
+      scale_color_manual(values = c("10th percentile" = "#E69F00", "Median" = "#4a5568",
+                                    "90th percentile" = "#0072B2"), name = NULL) +
+      scale_x_continuous(labels = label_dollar(scale = 1e-3, suffix = "K")) +
+      labs(
+        title = paste0(selected_occ_title(), ": Entry-Level to Senior Pay"),
+        subtitle = "12 largest metros for this occupation, sorted by median wage",
+        x = "Annual wage (USD)",
+        y = NULL,
+        caption  = paste0(
+          if (n_topcoded > 0) paste0(n_topcoded, " of ", nrow(all_d), " metros excluded: 90th percentile top-coded by BLS.\n") else "",
+          "Source: U.S. Bureau of Labor Statistics, OEWS May 2024."
+        )
+      ) +
+      theme_bls()
+  }, res = 96)
 
   # --- TAB 3A OUTPUT: STATISTICAL HYPOTHESIS TEST (Task 5A) ------------------
   output$hypothesis_test_table <- renderTable({
