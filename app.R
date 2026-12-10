@@ -5,7 +5,7 @@
 #   0. Prerequisites: Make sure R (>= 4.1.0, recommended 4.4.x or 4.5.x) and
 #      RStudio Desktop are installed on your computer first, along with the
 #      required packages (run once inside the R Console):
-#        install.packages(c("shiny", "shinydashboard", "tidyverse", "scales", "broom"))
+#        install.packages(c("shiny", "shinydashboard", "tidyverse", "scales", "broom", "maps", "ggridges"))
 #   1. Download the BLS CSVs into `data/` (run once in Terminal):
 #        Rscript fetch_bls_data.R
 #   2. Do NOT rename this file - leave it named `app.R` right next to the `data/`
@@ -311,51 +311,6 @@ filter_choices <- levels(qcew_clean$industry_clean)
 # --- YOUR CODE HERE (STEP 2: Statistical Hypothesis Test) --------------------
 
 
-# Provisional inputs until Carter and Nam merge their Step 1 objects.
-if (!exists("qcew_clean")) {
-  county_raw <- read_csv("data/bls_qcew_county.csv", col_types = cols(area_fips = col_character()),
-                         show_col_types = FALSE)
-  county_geo <- county_raw |>
-    filter(!str_detect(area_fips, "(000|999)$")) |>
-    mutate(state_fips = str_sub(area_fips, 1, 2)) |>
-    inner_join(state_lookup, by = "state_fips")
-  sectors <- c(Retail_Trade = "Retail Trade", Information_Tech_Media = "Information (Tech & Media)",
-               Healthcare_Social_Assistance = "Healthcare & Social Assistance")
-  county_sectors <- filter(county_geo, industry_label %in% names(sectors))
-  qcew_clean <- county_sectors |>
-    filter(annual_avg_estabs > 0, annual_avg_emplvl > 0, annual_avg_wkly_wage > 0) |>
-    mutate(industry_clean = factor(unname(sectors[industry_label])),
-           workers_per_estab = annual_avg_emplvl / annual_avg_estabs) |>
-    group_by(industry_clean) |>
-    mutate(high_wage = factor(if_else(annual_avg_wkly_wage > median(annual_avg_wkly_wage),
-                                      "Above", "At or below"))) |>
-    ungroup()
-  qcew_audit <- tibble(Step = c("Raw rows", "Counties in 50 states and DC", "Selected private industries",
-                                "Positive jobs, establishments and wages"),
-                       Rows = c(nrow(county_raw), nrow(county_geo), nrow(county_sectors), nrow(qcew_clean)))
-}
-if (!exists("msa_clean")) {
-  metro_raw <- read_csv("data/bls_oews_msa.csv", col_types = cols(area = col_character()),
-                        show_col_types = FALSE)
-  metro_detail <- filter(metro_raw, o_group == "detailed")
-  metro_floor <- filter(metro_detail, tot_emp >= MIN_MSA_EMP)
-  oews_nat_clean <- read_csv("data/bls_oews_national.csv", show_col_types = FALSE) |>
-    filter(o_group == "detailed") |>
-    select(occ_code, occ_title, tot_emp, a_median, a_pct10, a_pct90)
-  msa_clean <- metro_floor |>
-    drop_na(loc_quotient, a_median) |>
-    left_join(select(oews_nat_clean, occ_code, a_median_nat = a_median), by = "occ_code",
-              relationship = "many-to-one") |>
-    mutate(
-      metro_short = if_else(str_detect(area_title, ","),
-                            str_c(str_extract(area_title, "^[^,-]+"), ", ", prim_state),
-                            area_title),
-      premium_pct = 100 * (a_median - a_median_nat) / a_median_nat
-    )
-  msa_audit <- tibble(Step = c("Raw metro rows", "Detailed occupations", "Employment floor",
-                               "Reported location quotient and median pay"),
-                      Rows = c(nrow(metro_raw), nrow(metro_detail), nrow(metro_floor), nrow(msa_clean)))
-}
 region_counts <- table(qcew_clean$region, qcew_clean$high_wage)
 region_test <- chisq.test(region_counts)
 region_test_tidy <- broom::tidy(region_test)
@@ -999,7 +954,8 @@ server <- function(input, output, session) {
         "but most tech workers sit in a handful of big, high-paying hubs, so the typical worker earns far more than",
         "the typical county. Retail and Healthcare are spread across the country, so their two numbers are close."),
       p(tags$b("US000 check: "),
-        "Our county-summed weighted averages land within about 1% of BLS's official national (US000) weekly wage",
+        sprintf("Our county-weighted averages differ from BLS's official national (US000) weekly wages by at most %.1f%%.",
+                max(abs(100 * (t3$weighted_avg / t3$us000_wkly_wage - 1)))),
         sprintf("(ours vs. BLS: %s). Our counties cover %s of BLS's national jobs.",
                 paste0(t3$short, " ", dollar(round(t3$weighted_avg)), " vs. ", dollar(t3$us000_wkly_wage), collapse = "; "),
                 paste0(t3$short, " ", sprintf("%.0f%%", t3$emp_coverage_pct), collapse = ", ")),
@@ -1190,7 +1146,7 @@ server <- function(input, output, session) {
                             n_wk_lab, " workers in ", n_cty_lab, " counties with ", comma(input$min_emp),
                             "+ workers. Lower 48 + DC.")
                    else
-                     paste0("Same color scale for all 3 industries. Gray = suppressed by BLS or\n",
+                     paste0("Same color scale for all 3 industries. Gray = no matched wage data or\n",
                             "under ", comma(input$min_emp), " workers. ", n_cty_lab, " counties shown. Lower 48 + DC."),
         caption  = "Source: U.S. Bureau of Labor Statistics, QCEW 2024 (private)."
       ) +
@@ -1252,7 +1208,7 @@ server <- function(input, output, session) {
 
   output$chart_3 <- renderPlot({
     rd <- ridge_data()
-    validate(need(all(rd$stats$n >= 5), "Too few counties in a region for this employment floor - lower the slider."))
+    validate(need(nrow(rd$stats) == length(region_order) && all(rd$stats$n >= 5), "Too few counties in a region for this employment floor - lower the slider."))
     weighted <- rd$weighted
 
     # Scale heights so the tallest ridge just fills its row (no overlap, so median lines stay inside their ridge)
