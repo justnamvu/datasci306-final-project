@@ -39,6 +39,7 @@ library(tidyverse)
 library(lubridate)
 library(scales)
 library(broom)
+library(maps)       # county polygons for Chart 2 (pure R, no system libraries needed)
 
 MIN_MSA_EMP <- 500
 MODEL_OCC <- "15-1252"  # Software Developers
@@ -182,10 +183,106 @@ occ_choices <- msa_clean |>
 rm(msa_step1, msa_step2, msa_step3, msa_step4, msa_step5)
 # --- END STEP 1 (OEWS part) ---------------------------------------------------
 
+# --- STEP 1 (QCEW part - Carter) ---------------------------------------------
+# 1a. Load county file; area_fips MUST be character so "01001" keeps its leading zero
+qcew_raw <- read_csv(
+  "data/bls_qcew_county.csv",
+  col_types = cols(area_fips = col_character(), industry_code = col_character(), .default = col_guess()),
+  show_col_types = FALSE
+)
+
+# Readable labels for the 3 private sectors we compare
+qcew_sectors <- c(
+  Retail_Trade                 = "Retail Trade",
+  Information_Tech_Media       = "Information (Tech & Media)",
+  Healthcare_Social_Assistance = "Healthcare & Social Assistance"
+)
+
+# 1b. Clean step by step, keeping each step so the audit table can report row counts
+qcew_step1 <- qcew_raw |> filter(!str_detect(area_fips, "(000|999)$"))      # drop statewide / unknown-county rows
+qcew_step2 <- qcew_step1 |> filter(str_sub(area_fips, 1, 2) <= "56")        # 50 states + DC (drop PR "72", VI "78")
+qcew_step3 <- qcew_step2 |> filter(industry_label != "Total_All_Industries")  # avoid double-counting the sectors
+qcew_step4 <- qcew_step3 |>                                                 # guard ratios and log scales
+  filter(annual_avg_estabs > 0, annual_avg_emplvl > 0, annual_avg_wkly_wage > 0)
+
+qcew_clean <- qcew_step4 |>
+  mutate(state_fips = str_sub(area_fips, 1, 2)) |>
+  left_join(state_lookup, by = "state_fips") |>
+  mutate(
+    industry_clean    = factor(unname(qcew_sectors[industry_label]), levels = unname(qcew_sectors)),
+    workers_per_estab = annual_avg_emplvl / annual_avg_estabs
+  ) |>
+  group_by(industry_clean) |>
+  mutate(high_wage = factor(
+    if_else(annual_avg_wkly_wage > median(annual_avg_wkly_wage), "Above", "At or below"),
+    levels = c("Above", "At or below")
+  )) |>
+  ungroup() |>
+  select(area_fips, state_fips, state_abbr, region, industry_clean,
+         annual_avg_estabs, annual_avg_emplvl, total_annual_wages, annual_avg_wkly_wage,
+         workers_per_estab, high_wage)
+
+qcew_audit <- tibble(
+  Step = c(
+    "QCEW county raw rows",
+    "Drop statewide/unknown codes ending 000/999",
+    "Keep 50 states + DC (state FIPS <= 56)",
+    "Drop Total_All_Industries",
+    "Keep positive estabs, employment and wages (qcew_clean)"
+  ),
+  Rows = c(nrow(qcew_raw), nrow(qcew_step1), nrow(qcew_step2), nrow(qcew_step3), nrow(qcew_step4))
+)
+rm(qcew_step1, qcew_step2, qcew_step3, qcew_step4)
+
+# 1c. Task 3: "typical county" (unweighted median) vs. "typical worker" (employment-weighted)
+#     weighted_avg = total payroll / (52 weeks x total employment)
+task3_summary <- qcew_clean |>
+  group_by(industry_clean) |>
+  summarise(
+    n_counties        = n(),
+    unweighted_median = median(annual_avg_wkly_wage),
+    weighted_avg      = sum(total_annual_wages) / (52 * sum(annual_avg_emplvl)),
+    .groups = "drop"
+  ) |>
+  mutate(gap_pct = 100 * (weighted_avg / unweighted_median - 1))
+
+# 1d. County polygons for the Chart 2 map (maps package; lower 48 + DC only).
+#     county.fips names multi-part counties "state,county:part", so strip the ":part" suffix.
+county_polys <- map_data("county") |>
+  mutate(polyname = paste(region, subregion, sep = ",")) |>
+  left_join(
+    maps::county.fips |>
+      mutate(polyname = str_remove(polyname, ":.*$"),
+             area_fips = str_pad(as.character(fips), 5, pad = "0")) |>
+      distinct(polyname, .keep_all = TRUE) |>
+      select(polyname, area_fips),
+    by = "polyname"
+  )
+state_polys <- map_data("state")
+
+# One shared color scale for all 3 industries on the Chart 2 map, so Retail, Tech and
+# Healthcare are directly comparable (2nd-98th percentile of every county-industry wage)
+map_wage_limits <- quantile(qcew_clean$annual_avg_wkly_wage, c(0.02, 0.98))
+
+# County centers for the weighted (bubble) view of Chart 2: middle of each county's outline
+county_centroids <- county_polys |>
+  filter(!is.na(area_fips)) |>
+  group_by(area_fips) |>
+  summarise(long = mean(range(long)), lat = mean(range(lat)), .groups = "drop")
+
+# Weighted quantile: smallest wage where the cumulative weight reaches p
+# (with all weights = 1 this is an ordinary unweighted quantile)
+wtd_quantile <- function(x, w, p) {
+  o  <- order(x)
+  cw <- cumsum(w[o]) / sum(w)
+  sapply(p, \(pp) x[o][which(cw >= pp)[1]])
+}
+# --- END STEP 1 (QCEW part) --------------------------------------------------
+
 # --- END STEP 1b -------------------------------------------------------------
 
-# TODO: Replace with real dropdown choices from your cleaned dataset (e.g., sort(unique(qcew_clean$industry_clean)))
-filter_choices <- c("TODO: Load your data in STEP 1")
+# Industry dropdown choices for Charts 1-3
+filter_choices <- levels(qcew_clean$industry_clean)
 
 # ==============================================================================
 # TODO (STEP 2): RUN YOUR STATISTICAL HYPOTHESIS TEST (Task 5A)
@@ -279,7 +376,12 @@ ui <- dashboardPage(
         class = "sidebar-filter-card",
         div(class = "sidebar-card-title", icon("sliders-h"), " Chart Filters"),
         selectInput("selected_industry", "Category / Sector Filter", choices = filter_choices),
-        sliderInput("min_emp", "Minimum County Employment", min = 0, max = 5000, value = 50, step = 50)
+        sliderInput("min_emp", "Minimum County Employment", min = 0, max = 5000, value = 50, step = 50),
+        radioButtons(
+          "pay_view", "Pay view (Charts 1-2)",
+          choices = c("Unweighted: typical county" = "unweighted",
+                      "Weighted: typical worker"   = "weighted")
+        )
       )
     ),
 
@@ -600,10 +702,10 @@ ui <- dashboardPage(
         # Chart 1 + Task 3 Summary Table
         fluidRow(
           box(
-            title = "Chart 1 (Task 3 - Weighted vs. Unweighted): e.g., Violin + Boxplot + Weighted Mean",
+            title = "Chart 1: County Wages by Industry (Violin + Boxplot)",
             status = "primary", solidHeader = TRUE, width = 7,
             plotOutput("chart_1", height = 340),
-            p(tags$b("Insight: "), "TODO: Explain what Chart 1 reveals and note your BLS US000 verification check.", style = "margin-top: 8px; color: #4a5568;")
+            uiOutput("chart_1_insight")
           ),
           box(
             title = "Task 3 Summary Table (Typical County vs. Typical Worker)",
@@ -615,10 +717,26 @@ ui <- dashboardPage(
         # Charts 2 & 3
         fluidRow(
           box(
-            title = "Chart 2: TODO (e.g., Indexed Line or Histogram + Density)",
+            title = "Chart 2: Where Is Pay High? (County Choropleth Map)",
             status = "primary", solidHeader = TRUE, width = 6,
+            radioButtons(
+              "map_industry", NULL, inline = TRUE,
+              choices = c("Retail" = "Retail Trade",
+                          "Tech" = "Information (Tech & Media)",
+                          "Healthcare" = "Healthcare & Social Assistance")
+            ),
             plotOutput("chart_2", height = 330),
-            p(tags$b("Insight: "), "TODO: Write your plain-English insight for Chart 2.", style = "margin-top: 8px; color: #4a5568;")
+            p(tags$b("Insight: "),
+              "All three maps share one color scale, so colors compare directly across industries. Retail is purple almost",
+              "everywhere: most counties pay $550-$750 a week, and only expensive metros such as San Francisco and Manhattan",
+              "turn orange. Tech and Healthcare light up in orange and yellow pockets. Tech's brightest spots are hubs such as",
+              "San Mateo and Santa Clara, CA (over $9,000 a week), while much of the rural interior is gray because BLS suppresses",
+              "counties with too few tech employers to protect confidentiality. Healthcare is reported in fewer counties than",
+              "Retail (about 1,850 vs. 3,060), but it pays more than Retail in 96% of the counties that report both. In all three industries the Northeast",
+              "and West have higher county medians than the Midwest and South. Switch to the weighted view (bubble size =",
+              "workers) and Tech's workforce collapses into a few large, bright-yellow bubbles (Los Angeles, the Bay Area,",
+              "Seattle, New York), which is why the typical tech worker earns far more than the typical tech county.",
+              style = "margin-top: 8px; color: #4a5568;")
           ),
           box(
             title = "Chart 3: TODO (e.g., Calendar Heatmap or Faceted Small Multiples)",
@@ -772,8 +890,17 @@ server <- function(input, output, session) {
   }, striped = TRUE, width = "100%")
 
   # --- TAB 2 OUTPUTS (Interactive Explorer, Task 3 & 6+ Charts) --------------
-  # TODO: Create a reactive() that filters your cleaned dataset using input$selected_industry / input$min_emp
-  # filtered_data <- reactive({ ... })
+  # --- County data for Charts 1-3 (Carter) ---
+  # All 3 industries, counties at or above the employment floor (Chart 1 compares industries)
+  county_emp_filtered <- reactive({
+    req(input$min_emp)
+    qcew_clean |> filter(annual_avg_emplvl >= input$min_emp)
+  })
+  # Selected industry only (Charts 2-3)
+  county_filtered <- reactive({
+    req(input$selected_industry)
+    county_emp_filtered() |> filter(industry_clean == input$selected_industry)
+  })
 
   # --- Metro data for Charts 4-6 (Nam) ---
   msa_filtered <- reactive({
@@ -810,8 +937,169 @@ server <- function(input, output, session) {
   }, striped = TRUE, width = "100%")
 
   # TODO: Replace each placeholder_plot(...) below with your real ggplot2 charts!
-  output$chart_1 <- renderPlot({ placeholder_plot("TODO: Add Chart 1 (e.g., Violin + Boxplot + Weighted Mean)") }, res = 96)
-  output$chart_2 <- renderPlot({ placeholder_plot("TODO: Add Chart 2 (e.g., Indexed Line or Histogram + Density)") }, res = 96)
+  # --- CHART 1 (Carter): Violin + boxplot ------------------------------------
+  output$chart_1 <- renderPlot({
+    d <- county_emp_filtered()
+    validate(need(nrow(d) > 0, "No counties meet this employment floor - lower the slider."))
+
+    weighted <- input$pay_view == "weighted"
+
+    # Axis labels: count counties (unweighted) or workers (weighted), matching what each view counts
+    marks <- d |>
+      group_by(industry_clean) |>
+      summarise(n = n(), workers = sum(annual_avg_emplvl), .groups = "drop") |>
+      mutate(axis_lab = paste0(
+        str_wrap(as.character(industry_clean), 16), "\n(",
+        if (weighted) paste0(label_number(accuracy = 0.1, scale_cut = cut_short_scale())(workers), " workers")
+        else paste0(comma(n), " counties"),
+        ")"
+      ))
+    d <- d |> left_join(select(marks, industry_clean, axis_lab), by = "industry_clean")
+    lab_levels <- marks$axis_lab[order(marks$industry_clean)]
+    d$axis_lab     <- factor(d$axis_lab, levels = rev(lab_levels))
+    d$selected     <- d$industry_clean == input$selected_industry
+
+    # Unweighted: every county counts once. Weighted: every county counts once per worker.
+    d$w <- if (weighted) d$annual_avg_emplvl else 1
+
+    # Box stats from (weighted) quantiles: whiskers p10-p90, box p25-p75, line = median
+    box <- d |>
+      group_by(axis_lab) |>
+      summarise(q = list(wtd_quantile(annual_avg_wkly_wage, w, c(0.10, 0.25, 0.50, 0.75, 0.90))),
+                .groups = "drop") |>
+      mutate(p10 = map_dbl(q, 1), p25 = map_dbl(q, 2), p50 = map_dbl(q, 3),
+             p75 = map_dbl(q, 4), p90 = map_dbl(q, 5))
+
+    ggplot(d, aes(x = annual_avg_wkly_wage, y = axis_lab)) +
+      geom_violin(aes(fill = selected, weight = w), color = NA, alpha = 0.55, scale = "width", width = 0.85,
+                  adjust = if (weighted) 1.5 else 1, quantiles = NULL) +
+      geom_boxplot(
+        data = box, stat = "identity", orientation = "y", width = 0.12,
+        aes(y = axis_lab, xmin = p10, xlower = p25, xmiddle = p50, xupper = p75, xmax = p90),
+        inherit.aes = FALSE, fill = "white", color = "#334155", linewidth = 0.4
+      ) +
+      scale_fill_manual(values = c(`TRUE` = "#2563eb", `FALSE` = "#cbd5e1"), guide = "none") +
+      # Same x-axis in both views so the shift is easy to see; extra room on the right for Tech's long tail
+      scale_x_log10(labels = label_dollar(accuracy = 1), breaks = c(250, 500, 1000, 2000, 4000, 8000),
+                    expand = expansion(mult = c(0.02, 0.06))) +
+      labs(
+        title    = if (weighted) "Weekly wages by industry, 2024: typical worker"
+                   else "Weekly wages by industry, 2024: typical county",
+        subtitle = paste0(if (weighted) "Box line = typical worker (employment-weighted median).\n"
+                          else "Box line = typical county (median wage).\n",
+                          "Counties with ", comma(input$min_emp), "+ workers in the industry."),
+        x = if (weighted) "Weekly wage, weighted by workers (USD, log scale)"
+            else "Average weekly wage per county (USD, log scale)",
+        y = NULL,
+        caption = "Box = 25th-75th percentile; whiskers = 10th-90th.\nSource: U.S. Bureau of Labor Statistics, QCEW 2024 (private)."
+      ) +
+      theme_bls(11)
+  }, res = 96)
+
+  # Chart 1 insight: numbers recomputed from the same filtered counties as the chart
+  output$chart_1_insight <- renderUI({
+    m <- county_emp_filtered() |>
+      group_by(industry_clean) |>
+      summarise(med = median(annual_avg_wkly_wage),
+                wavg = sum(total_annual_wages) / (52 * sum(annual_avg_emplvl)), .groups = "drop") |>
+      mutate(gap = 100 * (wavg / med - 1)) |>
+      arrange(desc(gap))
+    top <- m[1, ]; low <- m[nrow(m), ]
+    p(tags$b("Insight: "),
+      sprintf("%s has the biggest gap between the typical county (%s/week) and the typical worker (%s/week): %+.0f%%.",
+              top$industry_clean, dollar(round(top$med)), dollar(round(top$wavg)), top$gap),
+      "The typical worker's pay sits far out in the violin's right tail, meaning most tech workers are clustered in a",
+      "handful of large, high-paying counties (Silicon Valley, Seattle, New York) rather than spread across the country.",
+      sprintf("%s is the most evenly spread (gap %+.0f%%): where most counties pay is close to what most workers earn.",
+              low$industry_clean, low$gap),
+      if (input$pay_view == "weighted")
+        "In this weighted view each county counts once per worker, so big, high-paying counties dominate and the Tech violin shifts sharply right."
+      else
+        "In this unweighted view each county counts once, no matter how many people work there. Switch to the weighted view to see the typical worker.",
+      "Wages are on a log scale because a few counties pay over 10x the median.",
+      style = "margin-top: 8px; color: #4a5568;")
+  })
+
+  # --- CHART 2 (Carter): County choropleth of weekly wages ------------------
+  output$chart_2 <- renderPlot({
+    req(input$map_industry)
+    d <- county_emp_filtered() |> filter(industry_clean == input$map_industry)
+    validate(need(nrow(d) > 0, "No counties meet this employment floor - lower the slider."))
+
+    weighted <- input$pay_view == "weighted"
+
+    # What's on the map (lower 48 + DC): counties for the unweighted view, workers for the weighted view
+    shown     <- semi_join(d, county_centroids, by = "area_fips")
+    n_cty_lab <- comma(nrow(shown))
+    n_wk_lab  <- label_number(accuracy = 0.1, scale_cut = cut_short_scale())(sum(shown$annual_avg_emplvl))
+
+    # Same color limits for every industry and both views (map_wage_limits, set in STEP 1);
+    # values beyond the limits are drawn at the end colors so a few extreme counties don't wash out the map
+    wage_scale_args <- list(
+      option = "plasma", trans = "log10",
+      limits = map_wage_limits, oob = squish,
+      breaks = if (weighted) c(500, 1000, 2000) else c(500, 750, 1000, 1500, 2000),
+      labels = label_dollar(accuracy = 1),
+      na.value = "#e5e7eb",
+      name = if (weighted) "County avg weekly wage (USD, log)" else "Avg weekly wage (USD, log scale)",
+      guide = guide_colorbar(title.position = "top", title.hjust = 0.5, order = 1,
+                             theme = theme(legend.key.width = unit(if (weighted) 4.5 else 8, "cm")))  # full bar length
+    )
+
+    if (weighted) {
+      # Weighted: one bubble per county, area = number of workers, color = wage.
+      # Biggest bubbles drawn first so small counties stay visible on top.
+      pts <- d |>
+        inner_join(county_centroids, by = "area_fips") |>
+        arrange(desc(annual_avg_emplvl))
+      p <- ggplot() +
+        geom_polygon(data = state_polys, aes(long, lat, group = group),
+                     fill = "#f1f5f9", color = "#94a3b8", linewidth = 0.25) +
+        geom_point(data = pts, aes(long, lat, size = annual_avg_emplvl, color = annual_avg_wkly_wage),
+                   alpha = 0.85, stroke = 0) +
+        do.call(scale_color_viridis_c, wage_scale_args) +
+        scale_size_area(max_size = 11, name = "Workers in county",
+                        breaks = c(10000, 50000, 150000),
+                        labels = label_number(scale_cut = cut_short_scale()),
+                        guide = guide_legend(title.position = "top", title.hjust = 0.5, order = 2))
+    } else {
+      # Unweighted: every county filled in, each one counts the same visually
+      map_df <- county_polys |>
+        left_join(select(d, area_fips, annual_avg_wkly_wage), by = "area_fips")
+      p <- ggplot(map_df, aes(long, lat, group = group)) +
+        geom_polygon(aes(fill = annual_avg_wkly_wage), color = NA) +
+        geom_polygon(data = state_polys, fill = NA, color = "white", linewidth = 0.3) +
+        do.call(scale_fill_viridis_c, wage_scale_args)
+    }
+
+    p +
+      coord_quickmap() +
+      labs(
+        title    = paste0("County weekly wages, 2024: ",
+                          c("Retail Trade" = "Retail", "Information (Tech & Media)" = "Tech & Media",
+                            "Healthcare & Social Assistance" = "Healthcare")[[input$map_industry]]),
+        subtitle = if (weighted)
+                     paste0("Bubble size = workers; color = wage (same scale for all 3 industries).\n",
+                            n_wk_lab, " workers in ", n_cty_lab, " counties with ", comma(input$min_emp),
+                            "+ workers. Lower 48 + DC.")
+                   else
+                     paste0("Same color scale for all 3 industries. Gray = suppressed by BLS or\n",
+                            "under ", comma(input$min_emp), " workers. ", n_cty_lab, " counties shown. Lower 48 + DC."),
+        caption  = "Source: U.S. Bureau of Labor Statistics, QCEW 2024 (private)."
+      ) +
+      theme_void(base_size = 11) +
+      theme(
+        plot.title      = element_text(face = "bold", size = 12.5, margin = margin(b = 4)),
+        plot.subtitle   = element_text(color = "#4a5568", size = 9.5, margin = margin(b = 6)),
+        plot.caption    = element_text(color = "#718096", size = 8.5, hjust = 0),
+        legend.position = "bottom",
+        legend.box      = "horizontal",
+        legend.spacing.x = unit(14, "pt"),
+        legend.title    = element_text(size = 9),
+        legend.key.height = unit(0.3, "cm"),
+        plot.margin     = margin(8, 8, 8, 8)
+      )
+  }, res = 96)
   output$chart_3 <- renderPlot({ placeholder_plot("TODO: Add Chart 3 (e.g., Calendar Heatmap or Faceted Small Multiples)") }, res = 96)
 
   # --- CHART 4 (Nam): Bubble - location quotient vs. median pay ----------------
