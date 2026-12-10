@@ -40,6 +40,9 @@ library(lubridate)
 library(scales)
 library(broom)
 
+MIN_MSA_EMP <- 500
+MODEL_OCC <- "15-1252"  # Software Developers
+
 # Shared colorblind-safe ggplot2 theme (feel free to customize)
 theme_bls <- function(base_size = 12) {
   theme_minimal(base_size = base_size) +
@@ -197,6 +200,56 @@ filter_choices <- c("TODO: Load your data in STEP 1")
 # --- YOUR CODE HERE (STEP 2: Statistical Hypothesis Test) --------------------
 
 
+# Provisional inputs until Carter and Nam merge their Step 1 objects.
+if (!exists("qcew_clean")) {
+  county_raw <- read_csv("data/bls_qcew_county.csv", col_types = cols(area_fips = col_character()),
+                         show_col_types = FALSE)
+  county_geo <- county_raw |>
+    filter(!str_detect(area_fips, "(000|999)$")) |>
+    mutate(state_fips = str_sub(area_fips, 1, 2)) |>
+    inner_join(state_lookup, by = "state_fips")
+  sectors <- c(Retail_Trade = "Retail Trade", Information_Tech_Media = "Information (Tech & Media)",
+               Healthcare_Social_Assistance = "Healthcare & Social Assistance")
+  county_sectors <- filter(county_geo, industry_label %in% names(sectors))
+  qcew_clean <- county_sectors |>
+    filter(annual_avg_estabs > 0, annual_avg_emplvl > 0, annual_avg_wkly_wage > 0) |>
+    mutate(industry_clean = factor(unname(sectors[industry_label])),
+           workers_per_estab = annual_avg_emplvl / annual_avg_estabs) |>
+    group_by(industry_clean) |>
+    mutate(high_wage = factor(if_else(annual_avg_wkly_wage > median(annual_avg_wkly_wage),
+                                      "Above", "At or below"))) |>
+    ungroup()
+  qcew_audit <- tibble(Step = c("Raw rows", "Counties in 50 states and DC", "Selected private industries",
+                                "Positive jobs, establishments and wages"),
+                       Rows = c(nrow(county_raw), nrow(county_geo), nrow(county_sectors), nrow(qcew_clean)))
+}
+if (!exists("msa_clean")) {
+  metro_raw <- read_csv("data/bls_oews_msa.csv", col_types = cols(area = col_character()),
+                        show_col_types = FALSE)
+  metro_detail <- filter(metro_raw, o_group == "detailed")
+  metro_floor <- filter(metro_detail, tot_emp >= MIN_MSA_EMP)
+  oews_nat_clean <- read_csv("data/bls_oews_national.csv", show_col_types = FALSE) |>
+    filter(o_group == "detailed") |>
+    select(occ_code, occ_title, tot_emp, a_median, a_pct10, a_pct90)
+  msa_clean <- metro_floor |>
+    drop_na(loc_quotient, a_median) |>
+    left_join(select(oews_nat_clean, occ_code, a_median_nat = a_median), by = "occ_code",
+              relationship = "many-to-one") |>
+    mutate(
+      metro_short = if_else(str_detect(area_title, ","),
+                            str_c(str_extract(area_title, "^[^,-]+"), ", ", prim_state),
+                            area_title),
+      premium_pct = 100 * (a_median - a_median_nat) / a_median_nat
+    )
+  msa_audit <- tibble(Step = c("Raw metro rows", "Detailed occupations", "Employment floor",
+                               "Reported location quotient and median pay"),
+                      Rows = c(nrow(metro_raw), nrow(metro_detail), nrow(metro_floor), nrow(msa_clean)))
+}
+region_counts <- table(qcew_clean$region, qcew_clean$high_wage)
+region_test <- chisq.test(region_counts)
+region_test_tidy <- broom::tidy(region_test)
+msa_model_data <- filter(msa_clean, occ_code == MODEL_OCC)
+national_benchmark <- filter(oews_nat_clean, occ_code == MODEL_OCC)$a_median
 # --- END STEP 2 --------------------------------------------------------------
 
 
@@ -479,13 +532,13 @@ ui <- dashboardPage(
         fluidRow(
           box(
             width = 12, status = "primary",
-            h3("TODO: Your Project Title Here (BLS Labor Market Data Story)", style = "margin-top: 0; font-weight: 600;"),
-            p("TODO: Briefly state your Task 1 Focus Area (e.g., Wages/Inflation/Turnover, Industry Spotlight, Geographic Divide, or Career Earnings) and which 2+ BLS datasets you are analyzing.",
+            h3("Where Work Pays | The Geographic Divide", style = "margin-top: 0; font-weight: 600;"),
+            p("We compare pay across U.S. counties and metro areas using 2024 QCEW county wages and May 2024 OEWS metro and national occupational estimates.",
               style = "color: #4a5568;"),
             tags$ol(
-              tags$li("TODO: Research Question 1..."),
-              tags$li("TODO: Research Question 2..."),
-              tags$li("TODO: Research Question 3...")
+              tags$li("How do weekly wages in retail, information, and healthcare vary by Census region, and how does employment weighting change the picture?"),
+              tags$li("Do software developers earn more in metros where the occupation is more concentrated?"),
+              tags$li("Which metros pay the largest premium over the national median for the same occupation?")
             )
           )
         ),
@@ -502,13 +555,13 @@ ui <- dashboardPage(
           box(
             title = "Data Cleaning & Audit Summary (Task 2)",
             status = "warning", solidHeader = TRUE, width = 6,
-            p("TODO: Summarize how you handled missing values (e.g., 2025-10-01 NAs or OEWS suppression), non-county 000/999 rows, territories, and o_group filtering."),
+            p("QCEW covers counties in the 50 states and DC. OEWS uses detailed occupations and requires reported employment, concentration and median pay. Missing and top-coded wage percentiles remain missing."),
             tableOutput("audit_table")
           ),
           box(
             title = "Engineered Features Summary (Task 2)",
             status = "success", solidHeader = TRUE, width = 6,
-            p("TODO: List the derived features you created (e.g., Real_Wage, workers_per_estab, spread_ratio, Metro Pay Premium)."),
+            p("Measures used to compare workplaces, county wages, and metro pay."),
             tableOutput("features_table")
           )
         )
@@ -595,9 +648,12 @@ ui <- dashboardPage(
         # Task 5A: Statistical Hypothesis Test
         fluidRow(
           box(
-            title = "Task 5A: Statistical Hypothesis Test (t.test, aov, chisq.test, or cor.test)",
+            title = "Task 5A: Above-median county wages by region",
             status = "warning", solidHeader = TRUE, width = 12,
-            p("TODO: State your H0 and H1 in plain English, show your test result, and explain what it means in everyday terms."),
+            p("H0: The share of county-industry records above their industry's median wage is the same across Census regions."),
+            p("H1: The share differs in at least one region."),
+            p("A county can contribute records for multiple industries. Dependence between those records makes the pooled test exploratory."),
+            textOutput("region_conclusion"),
             tableOutput("hypothesis_test_table")
           )
         ),
@@ -607,7 +663,8 @@ ui <- dashboardPage(
           box(
             width = 12, status = "primary",
             h3("Task 5B: Linear Regression Model (lm) & Live Predictor", style = "margin-top: 0; font-weight: 600;"),
-            p("TODO: Explain why lm() is appropriate for your chosen variables and write your fitted equation here.", style = "color: #4a5568;")
+            p("The model estimates software developers' metro median annual pay in dollars. It uses concentration and log employment so equal proportional changes in employment have equal modeled dollar effects."),
+            textOutput("lm_equation")
           )
         ),
 
@@ -623,10 +680,11 @@ ui <- dashboardPage(
           box(
             title = "Enter Values for Live Prediction (predict())",
             status = "primary", solidHeader = TRUE, width = 4,
-            # TODO: Replace these controls with the exact predictors in your lm()
-            selectInput("pred_industry", "Category / Sector", choices = filter_choices),
-            numericInput("pred_estabs", "Number of Establishments", value = 200, min = 1, max = 50000),
-            sliderInput("pred_wpe", "Workers per Establishment", min = 2, max = 250, value = 25)
+            numericInput("pred_lq", "Location quotient", median(msa_model_data$loc_quotient),
+                         min = min(msa_model_data$loc_quotient), max = max(msa_model_data$loc_quotient), step = 0.01),
+            numericInput("pred_emp", "Software developer employment", round(median(msa_model_data$tot_emp)),
+                         min = min(msa_model_data$tot_emp), max = max(msa_model_data$tot_emp), step = 1),
+            p("The interval estimates the mean metro median pay for these inputs.")
           ),
           box(
             title = "Live Prediction & Benchmark Comparison",
@@ -650,13 +708,14 @@ ui <- dashboardPage(
             title = "Linear Trend Plot (geom_smooth(method = 'lm'))",
             status = "primary", solidHeader = TRUE, width = 6,
             plotOutput("lm_trend_plot", height = 330),
-            p(tags$b("Insight: "), "TODO: Interpret the direction and strength of your linear relationship.", style = "margin-top: 8px; color: #4a5568;")
+            textOutput("lm_trend_insight")
           ),
           box(
             title = "Residual Diagnostic Plot (Residuals vs. Fitted)",
             status = "primary", solidHeader = TRUE, width = 6,
             plotOutput("lm_resid_plot", height = 330),
-            p(tags$b("Diagnostics & Limitations: "), "TODO: Comment on linearity, spread, outliers, and omitted variables.", style = "margin-top: 8px; color: #4a5568;")
+            textOutput("lm_resid_insight"),
+            p("Local living costs and employer mix are outside the model. The fitted relationships are descriptive.")
           )
         )
       )
@@ -671,32 +730,23 @@ server <- function(input, output, session) {
 
   # --- TAB 1 OUTPUTS (Overview & Data Audit) ---------------------------------
   output$kpi_overview_1 <- renderValueBox({
-    # TODO: Replace with a real dataset count (e.g., comma(nrow(qcew_clean)))
-    valueBox("TODO", "Dataset 1 Clean Rows", color = "light-blue", width = NULL)
+    valueBox(comma(n_distinct(qcew_clean$area_fips)), "Counties represented", color = "light-blue", width = NULL)
   })
   output$kpi_overview_2 <- renderValueBox({
-    # TODO: Replace with a second dataset count (e.g., comma(nrow(ts_wide)))
-    valueBox("TODO", "Dataset 2 Clean Rows", color = "teal", width = NULL)
+    valueBox(comma(n_distinct(msa_clean$area)), "Metros represented", color = "teal", width = NULL)
   })
   output$kpi_overview_3 <- renderValueBox({
-    # TODO: Replace with a third high-level KPI (e.g., number of industries, metros, or years)
-    valueBox("TODO", "Groups / Time Span", color = "purple", width = NULL)
+    valueBox(comma(nrow(msa_model_data)), "Software developer metros in model", color = "purple", width = NULL)
   })
-
   output$audit_table <- renderTable({
-    # TODO (Task 2): Build a summary tibble of your real audit counts (raw vs. dropped vs. clean)
-    tibble(
-      `Audit Check` = c("TODO: Missing values / 2025-10-01 NAs", "TODO: Non-county / territory / o_group filter"),
-      Result        = c("Add your counts here", "Add your counts here")
-    )
-  }, striped = TRUE, width = "100%")
-
+    bind_rows(QCEW = qcew_audit, OEWS = msa_audit, .id = "Dataset")
+  }, striped = TRUE, width = "100%", digits = 0)
   output$features_table <- renderTable({
-    # TODO (Task 2): List the derived features you engineered and what each measures
-    tibble(
-      Feature = c("TODO: Feature 1", "TODO: Feature 2"),
-      Meaning = c("Explain what Feature 1 measures", "Explain what Feature 2 measures")
-    )
+    tribble(~Feature, ~Calculation,
+            "Workers per establishment", "County-industry employment divided by establishments.",
+            "Above-median wage", "Weekly wage above the median across counties in the same industry.",
+            "Metro pay premium", "100 × (metro median / national median − 1) for the same occupation.",
+            "Log employment", "Natural log of metro employment for the occupation.")
   }, striped = TRUE, width = "100%")
 
   # --- TAB 2 OUTPUTS (Interactive Explorer, Task 3 & 6+ Charts) --------------
@@ -736,50 +786,121 @@ server <- function(input, output, session) {
 
   # --- TAB 3A OUTPUT: STATISTICAL HYPOTHESIS TEST (Task 5A) ------------------
   output$hypothesis_test_table <- renderTable({
-    # TODO: Replace with your real t.test(), aov(), chisq.test(), or cor.test() results
-    tibble(
-      Test = "TODO: Your Module 18 Test",
-      `H0 vs. H1` = "TODO: State H0 and H1 in plain English",
-      `Statistic & p-value` = "TODO",
-      `Plain-English Conclusion` = "TODO: Explain what the p-value means in everyday terms"
-    )
+    tibble(Test = region_test_tidy$method, Records = comma(sum(region_counts)),
+           "Chi-squared" = round(region_test_tidy$statistic, 2), df = region_test_tidy$parameter,
+           "p-value" = format.pval(region_test_tidy$p.value, eps = 0.001),
+           "Decision at 0.05" = if_else(region_test_tidy$p.value < 0.05, "Reject H0", "Fail to reject H0"))
   }, striped = TRUE, width = "100%")
 
-  # ============================================================================
-  # TODO (STEP 7 - LAST, AFTER EDA): MODEL BUILDING (lm()), DIAGNOSTICS & PREDICT
-  # ============================================================================
-  # Fit your linear regression model (lm()) right here OUTSIDE any reactive(),
-  # so it runs once per session (after your EDA and hypothesis test) rather than
-  # refitting on every slider change. Only put predict() inside a reactive().
-  #
-  # Pattern:
-  #   my_lm        <- lm(your_y ~ your_x1 + your_x2, data = your_clean_df)
-  #   my_lm_glance <- broom::glance(my_lm)
-  #   my_lm_tidy   <- broom::tidy(my_lm)
-  #   my_lm_aug    <- broom::augment(my_lm, data = your_clean_df)
-  # --- YOUR CODE HERE (STEP 7: Fit lm() Model) --------------------------------
+  output$region_conclusion <- renderText({
+    shares <- prop.table(region_counts, margin = 1)[, "Above"]
+    sprintf("%s The above-median share ranges from %s in the %s to %s in the %s.",
+            if (region_test_tidy$p.value < 0.05) "The pooled results suggest above-median pay varies by region."
+            else "The pooled results provide insufficient evidence of a regional difference.",
+            percent(min(shares), accuracy = 0.1), names(which.min(shares)),
+            percent(max(shares), accuracy = 0.1), names(which.max(shares)))
+  })
 
+  # STEP 7: Fit once per session. Inputs update only the prediction.
+  msa_lm <- lm(a_median ~ loc_quotient + log(tot_emp), data = msa_model_data)
+  msa_lm_glance <- broom::glance(msa_lm)
+  msa_lm_tidy <- broom::tidy(msa_lm)
+  msa_lm_aug <- broom::augment(msa_lm, data = msa_model_data)
+  model_caption <- "Source: U.S. Bureau of Labor Statistics, May 2024 OEWS"
 
-  # --- END STEP 7 -------------------------------------------------------------
-
-  output$kpi_r2    <- renderValueBox({ valueBox("TODO", "Adjusted R² (from broom::glance)", color = "light-blue", width = NULL) })
-  output$kpi_n     <- renderValueBox({ valueBox("TODO", "Model Sample Size (N)", color = "teal", width = NULL) })
-  output$kpi_fstat <- renderValueBox({ valueBox("TODO", "F-Statistic & p-value", color = "green", width = NULL) })
-
+  output$lm_equation <- renderText({
+    sprintf("Fitted annual pay ($) = %.2f %+.2f × location quotient %+.2f × log(employment).",
+            msa_lm_tidy$estimate[1], msa_lm_tidy$estimate[2], msa_lm_tidy$estimate[3])
+  })
+  output$kpi_r2 <- renderValueBox({
+    valueBox(sprintf("%.3f / %.3f", msa_lm_glance$r.squared, msa_lm_glance$adj.r.squared),
+             "R² / adjusted R²", color = "light-blue", width = NULL)
+  })
+  output$kpi_n <- renderValueBox({
+    valueBox(comma(msa_lm_glance$nobs), "Metro areas in model", color = "teal", width = NULL)
+  })
+  output$kpi_fstat <- renderValueBox({
+    valueBox(number(msa_lm_glance$statistic, accuracy = 0.1),
+             paste("F statistic, p", format.pval(msa_lm_glance$p.value, eps = 0.001)),
+             color = "green", width = NULL)
+  })
   output$lm_coef_table <- renderTable({
-    # TODO: Return broom::tidy(my_lm) with plain-English slope interpretations
-    tibble(Term = "TODO", Estimate = "-", `p-value` = "-", `Plain-English Meaning` = "Run broom::tidy(my_lm) here")
+    transmute(msa_lm_tidy,
+      Term = c("Intercept", "Location quotient", "Log employment"),
+      Estimate = number(estimate, accuracy = 0.01),
+      "Std. error" = number(std.error, accuracy = 0.01),
+      "t statistic" = number(statistic, accuracy = 0.01),
+      "p-value" = format.pval(p.value, eps = 0.001),
+      Interpretation = c(
+        "Baseline at zero concentration and one job, outside the sample.",
+        sprintf("One more point of concentration changes fitted pay by %s at the same employment.",
+                dollar(estimate[2], accuracy = 1)),
+        sprintf("Doubling employment changes fitted pay by %s at the same concentration.",
+                dollar(estimate[3] * log(2), accuracy = 1))
+      ))
   }, striped = TRUE, width = "100%")
 
+  pred_ci <- reactive({
+    req(is.finite(input$pred_lq), is.finite(input$pred_emp))
+    validate(need(
+      between(input$pred_lq, min(msa_model_data$loc_quotient), max(msa_model_data$loc_quotient)) &&
+        between(input$pred_emp, min(msa_model_data$tot_emp), max(msa_model_data$tot_emp)),
+      "Enter concentration and employment within the observed ranges."
+    ))
+    predict(msa_lm, tibble(loc_quotient = input$pred_lq, tot_emp = input$pred_emp),
+            interval = "confidence", level = 0.95)
+  })
   output$pred_table <- renderTable({
-    # TODO: Build a 1-row newdata tibble from input$pred_* and call predict(my_lm, newdata, interval = "confidence")
-    tibble(Metric = c("Predicted Wage", "95% Confidence Interval", "Benchmark Comparison"),
-           Value  = c("TODO: call predict(my_lm, newdata)", "TODO", "TODO"))
+    estimate <- pred_ci()
+    tibble(Metric = c("Fitted metro median", "95% confidence interval", "National median", "Difference"),
+           Value = c(dollar(estimate[1, "fit"], accuracy = 1),
+                     paste(dollar(estimate[1, c("lwr", "upr")], accuracy = 1), collapse = " to "),
+                     dollar(national_benchmark, accuracy = 1),
+                     dollar(estimate[1, "fit"] - national_benchmark, accuracy = 1)))
   }, striped = TRUE, width = "100%")
-
-  output$pred_plot     <- renderPlot({ placeholder_plot("TODO: Plot industry distribution with vertical line at predicted wage") }, res = 96)
-  output$lm_trend_plot <- renderPlot({ placeholder_plot("TODO: Add scatter + geom_smooth(method = 'lm')") }, res = 96)
-  output$lm_resid_plot <- renderPlot({ placeholder_plot("TODO: Add Residuals vs. Fitted diagnostic plot (broom::augment)") }, res = 96)
+  output$pred_plot <- renderPlot({
+    estimate <- pred_ci()
+    comparison <- tibble(
+      benchmark = c("Model estimate", "National median"),
+      wage = c(estimate[1, "fit"], national_benchmark),
+      lower = c(estimate[1, "lwr"], national_benchmark),
+      upper = c(estimate[1, "upr"], national_benchmark)
+    )
+    ggplot(comparison, aes(wage, benchmark)) +
+      geom_segment(aes(x = lower, xend = upper, yend = benchmark), linewidth = 1) +
+      geom_point(size = 3, color = "#2563eb") +
+      scale_x_continuous(labels = label_dollar()) +
+      labs(title = "Software developer pay benchmark", x = "Annual pay (USD)", y = NULL,
+           caption = model_caption) + theme_bls()
+  }, res = 96)
+  output$lm_trend_plot <- renderPlot({
+    ggplot(msa_model_data, aes(loc_quotient, a_median)) +
+      geom_point(alpha = 0.55) +
+      geom_smooth(method = "lm", formula = y ~ x) +
+      scale_y_continuous(labels = label_dollar()) +
+      labs(title = "Pay and occupation concentration", x = "Location quotient",
+           y = "Metro median annual pay (USD)", caption = model_caption) + theme_bls()
+  }, res = 96)
+  output$lm_trend_insight <- renderText({
+    sprintf("The raw association is positive (Pearson r = %.2f). The coefficient table shows the relationship after accounting for employment.",
+            cor(msa_model_data$loc_quotient, msa_model_data$a_median))
+  })
+  output$lm_resid_plot <- renderPlot({
+    ggplot(msa_lm_aug, aes(.fitted, .resid)) +
+      geom_hline(yintercept = 0, linetype = "dashed") +
+      geom_point(alpha = 0.55) +
+      geom_smooth(method = "loess", formula = y ~ x, se = FALSE, color = "#2563eb") +
+      scale_x_continuous(labels = label_dollar()) +
+      scale_y_continuous(labels = label_dollar()) +
+      labs(title = "Residuals vs. fitted pay", x = "Fitted annual pay (USD)",
+           y = "Observed minus fitted pay (USD)", caption = model_caption) + theme_bls()
+  }, res = 96)
+  output$lm_resid_insight <- renderText({
+    largest <- which.max(abs(msa_lm_aug$.resid))
+    sprintf("Residuals range from %s to %s. The largest absolute error is in %s. The smoothed line helps check curvature and the vertical spread helps check error variance.",
+            dollar(min(msa_lm_aug$.resid), accuracy = 1), dollar(max(msa_lm_aug$.resid), accuracy = 1),
+            msa_lm_aug$area_title[largest])
+  })
 }
 
 # ==============================================================================
