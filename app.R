@@ -84,6 +84,9 @@ state_lookup <- tibble(
   )
 )
 
+MIN_MSA_EMP <- 500
+MODEL_OCC   <- "15-1252"
+
 # ==============================================================================
 # TODO (STEP 1): LOAD & CLEAN YOUR BLS DATASETS (AT THE TOP OF app.R)
 # ==============================================================================
@@ -115,20 +118,66 @@ state_lookup <- tibble(
 #   show_col_types = FALSE
 # )
 
+# --- STEP 1 (OEWS part - Nam) ------------------------------------------------
+# 1a. Load OEWS metro + national files
+oews_msa_raw <- read_csv(
+  "data/bls_oews_msa.csv",
+  col_types = cols(area = col_character(), occ_code = col_character(), .default = col_guess()),
+  show_col_types = FALSE
+)
+oews_nat_raw <- read_csv(
+  "data/bls_oews_national.csv",
+  col_types = cols(area = col_character(), occ_code = col_character(), .default = col_guess()),
+  show_col_types = FALSE
+)
 
-# --- END STEP 1a -------------------------------------------------------------
+# 1b. National benchmark: detailed occupations only (avoids SOC double-counting)
+oews_nat_clean <- oews_nat_raw |>
+  filter(o_group == "detailed") |>
+  select(occ_code, occ_title, tot_emp, a_median, a_pct10, a_pct90)
 
-# 1b. TODO (Task 2): Write your data audit, cleaning, and feature-engineering code here!
-#   - Audit missing values (e.g., 2025-10-01 time-series gaps, OEWS hourly/top-coded NAs)
-#   - Filter non-county rows ending in 000/999 and territories (> "56") in QCEW
-#   - Filter to ONE o_group level in OEWS (e.g., "detailed" or "major") because OEWS
-#     stacks nested summary levels (total/major/minor/broad/detailed) in one table,
-#     so summing without filtering o_group double-counts the same workers up to 5x!
-#   - Guard against zero/non-positive values and apply employment floors where needed
-#   - Engineer derived features for your chosen focus area (e.g., Real_Wage,
-#     quits_to_layoffs, workers_per_estab, spread_ratio, pay_skew, Metro Pay Premium)
-# --- YOUR CODE HERE (STEP 1b: Clean, Audit & Engineer Features) --------------
+# 1c. Metro table: clean step by step, recording row counts for the audit table
+msa_step1 <- oews_msa_raw |> filter(o_group == "detailed")
+msa_step2 <- msa_step1 |> filter(prim_state != "PR")
+msa_step3 <- msa_step2 |> filter(!is.na(tot_emp), !is.na(loc_quotient)) 
+msa_step4 <- msa_step3 |> filter(!is.na(a_median), a_median > 0)
+msa_step5 <- msa_step4 |> filter(tot_emp >= MIN_MSA_EMP)
 
+msa_clean <- msa_step5 |>
+  mutate(
+    # "Allentown-Bethlehem-Easton, PA-NJ" -> "Allentown, PA" (keep Winston-Salem intact)
+    city = str_extract(area_title, "^[^,]+"),
+    city = if_else(str_starts(city, "Winston-Salem"), "Winston-Salem", str_remove(city, "-.*$")),
+    metro_short = paste0(city, ", ", str_extract(area_title, "(?<=, )[A-Z]{2}"))
+  ) |>
+  left_join(select(oews_nat_clean, occ_code, a_median_nat = a_median), by = "occ_code") |>
+  mutate(premium_pct = 100 * (a_median - a_median_nat) / a_median_nat) |>
+  select(area, area_title, metro_short, prim_state, occ_code, occ_title,
+         tot_emp, jobs_1000, loc_quotient, a_median, a_pct10, a_pct90,
+         a_median_nat, premium_pct)
+
+msa_audit <- tibble(
+  Step = c(
+    "OEWS MSA raw rows",
+    "Keep o_group == \"detailed\"",
+    "Drop Puerto Rico metros",
+    "Drop missing tot_emp / loc_quotient",
+    "Drop missing or top-coded a_median",
+    paste0("Keep tot_emp >= ", MIN_MSA_EMP, " (msa_clean)")
+  ),
+  Rows = c(nrow(oews_msa_raw), nrow(msa_step1), nrow(msa_step2),
+           nrow(msa_step3), nrow(msa_step4), nrow(msa_step5))
+)
+
+# Dropdown choices for Tab 2
+occ_choices <- msa_clean |>
+  count(occ_code, occ_title) |>
+  filter(n >= 30) |>
+  arrange(occ_title) |>
+  (\(d) setNames(d$occ_code, d$occ_title))()
+
+rm(msa_step1, msa_step2, msa_step3, msa_step4, msa_step5)
+# --- END STEP 1 (OEWS part) ---------------------------------------------------
 
 # --- END STEP 1b -------------------------------------------------------------
 
