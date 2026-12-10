@@ -283,6 +283,22 @@ ui <- dashboardPage(
       )
     ),
 
+    # --- Metro filters for Charts 4-6 (Nam) ---
+    conditionalPanel(
+      condition = "input.tabs == 'charts'",
+      div(
+        class = "sidebar-filter-card",
+        div(class = "sidebar-card-title", icon("city"), " Metro Filters (Charts 4-6)"),
+        selectInput(
+          "selected_occ", "Occupation",
+          choices  = occ_choices,
+          selected = MODEL_OCC
+        ),
+        p("Metros with at least 500 workers in the selected occupation.",
+          style = "font-size: 11.5px; color: #64748b; margin-top: -6px;")
+      )
+    ),
+
     # --- Sidebar Note for Tab 3 (Model) ---
     conditionalPanel(
       condition = "input.tabs == 'model'",
@@ -753,6 +769,17 @@ server <- function(input, output, session) {
   # TODO: Create a reactive() that filters your cleaned dataset using input$selected_industry / input$min_emp
   # filtered_data <- reactive({ ... })
 
+  # --- Metro data for Charts 4-6 (Nam) ---
+  msa_filtered <- reactive({
+    req(input$selected_occ)
+    msa_clean |> filter(occ_code == input$selected_occ)
+  })
+
+  # Selected occupation's title, for chart titles and insights
+  selected_occ_title <- reactive({
+    names(occ_choices)[occ_choices == input$selected_occ]
+  })
+
   output$kpi_total_emp <- renderValueBox({
     # TODO: Compute a dynamic summary KPI from your reactive filtered dataset
     valueBox("TODO", "Active Selection KPI 1", color = "light-blue", width = NULL)
@@ -780,7 +807,7 @@ server <- function(input, output, session) {
   output$chart_1 <- renderPlot({ placeholder_plot("TODO: Add Chart 1 (e.g., Violin + Boxplot + Weighted Mean)") }, res = 96)
   output$chart_2 <- renderPlot({ placeholder_plot("TODO: Add Chart 2 (e.g., Indexed Line or Histogram + Density)") }, res = 96)
   output$chart_3 <- renderPlot({ placeholder_plot("TODO: Add Chart 3 (e.g., Calendar Heatmap or Faceted Small Multiples)") }, res = 96)
-  output$chart_4 <- renderPlot({ placeholder_plot("TODO: Add Chart 4 (e.g., Dumbbell Range or Horizontal Bar Chart)") }, res = 96)
+  output$chart_4 <- renderPlot({ placeholder_plot(paste0(selected_occ_title(), ": ", nrow(msa_filtered()), " metros")) }, res = 96)
   output$chart_5 <- renderPlot({ placeholder_plot("TODO: Add Chart 5 (e.g., Scatter / Bubble Plot or State Density)") }, res = 96)
   output$chart_6 <- renderPlot({ placeholder_plot("TODO: Add Chart 6 (e.g., Choropleth Map, Treemap, or Beeswarm Plot)") }, res = 96)
 
