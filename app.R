@@ -634,13 +634,17 @@ ui <- dashboardPage(
             title = "Chart 4: Does Concentration Pay? (Bubble Chart)",
             status = "primary", solidHeader = TRUE, width = 6,
             plotOutput("chart_4", height = 400),
-            p(tags$b("Insight: "), "TODO: Write your plain-English insight for Chart 4.", style = "margin-top: 8px; color: #4a5568;")
+            p(tags$b("Insight: "),
+              "For Software Developers (default view), metros that specialize in the job pay more: location quotient and median pay are moderately positively correlated (r = 0.60, 169 metros). Metros with an above-average concentration (LQ > 1) have a typical median of $129,600, versus $117,550 where the job is under-represented. San Jose is the outlier on both axes, with 7.4 times the national concentration and a $208K median. Concentration alone does not set pay, though: New York sits near LQ 1.2 but pays $162K, which points to cost of living and industry mix as other drivers. Select other occupations to compare; for Registered Nurses the pattern is much weaker.",
+              style = "margin-top: 8px; color: #4a5568;")
           ),
           box(
             title = "Chart 5: Metro Pay Premium (Diverging Bar Chart)",
             status = "primary", solidHeader = TRUE, width = 6,
             plotOutput("chart_5", height = 400),
-            p(tags$b("Insight: "), "TODO: Write your plain-English insight for Chart 5.", style = "margin-top: 8px; color: #4a5568;")
+            p(tags$b("Insight: "),
+              "The same job pays very differently by location. Software Developers in San Jose earn 56% above the U.S. median ($133,080), while those in Sioux Falls earn 34% below it, a 90-point swing for identical work. Every top-paying metro is a coastal or tech hub (San Jose, San Francisco, Seattle, New York, Boulder). Notably, only 13% of the 169 metros pay above the national median: the national figure is pulled up by a few large, high-wage hubs, so the 'typical metro' pays less than the 'typical developer' earns. This is the same weighted-vs-unweighted effect explored in Task 3.",
+              style = "margin-top: 8px; color: #4a5568;")
           )
         ),
 
@@ -650,7 +654,9 @@ ui <- dashboardPage(
             title = "Chart 6: Entry-Level vs. Senior Pay by Metro (Dumbbell Plot)",
             status = "primary", solidHeader = TRUE, width = 12,
             plotOutput("chart_6", height = 420),
-            p(tags$b("Insight: "), "TODO: Write your plain-English insight for Chart 6.", style = "margin-top: 8px; color: #4a5568;")
+            p(tags$b("Insight: "),
+              "Among the 12 largest Software Developer markets, the top tier (New York, Los Angeles, Boston, Washington DC, Denver) raises pay at every career stage: entry-level (10th percentile) pay of about $94K-$100K, versus about $78K-$82K elsewhere, and senior (90th percentile) pay above $208K. Within each metro, senior developers earn roughly 2.1-2.5 times what entry-level developers earn; Austin has the widest ratio (2.46x), with a South-level starting salary ($81K) but a near-coastal senior ceiling ($199K). Six metros are excluded because BLS top-codes their 90th percentile, so the true senior pay in those markets is even higher.",
+              style = "margin-top: 8px; color: #4a5568;")
           )
         )
       ),
@@ -815,13 +821,24 @@ server <- function(input, output, session) {
     validate(need(nrow(d) >= 5, "Too few metros (fewer than 5) for this occupation - pick another."))
 
     nat_med <- d$a_median_nat[1]
-    lab_d <- d |> slice_max(a_median, n = 4) # label only the 4 top-paying metros
+    
+    # Label up to 4 top-paying metros, skipping any that sit too close to one already labeled (prevent overlapping text at any plot size)
+    x_rng <- diff(range(log10(d$loc_quotient)))
+    y_rng <- diff(range(d$a_median))
+    cand <- d |> slice_max(a_median, n = 10) |>
+      mutate(nx = log10(loc_quotient) / x_rng, ny = a_median / y_rng)
+    keep  <- logical(nrow(cand))
+    for (i in seq_len(nrow(cand))) {
+      prev <- cand[keep, ]
+      keep[i] <- sum(keep) < 4 &&
+        !any(abs(prev$nx - cand$nx[i]) < 0.30 & abs(prev$ny - cand$ny[i]) < 0.10)
+    }
+    lab_d <- cand[keep, ]
 
     ggplot(d, aes(x = loc_quotient, y = a_median)) +
       { if (!is.na(nat_med)) geom_hline(yintercept = nat_med, linetype = "dashed", color = "#4a5568") } +
       geom_point(aes(size = tot_emp, fill = region), shape = 21, color = "white", alpha = 0.8, stroke = 0.4) +
-      geom_text(data = lab_d, aes(label = metro_short), size = 3.1, vjust = -1.1,
-                check_overlap = TRUE, color = "#1f2328") +
+      geom_text(data = lab_d, aes(label = metro_short), size = 3.1, vjust = -1.1, color = "#1f2328") +
       scale_x_log10(breaks = c(0.1, 0.25, 0.5, 1, 2, 4, 8), labels = label_number(accuracy = 0.01, drop0trailing = TRUE),
                     expand = expansion(mult = c(0.05, 0.12))) +
       scale_y_continuous(labels = label_dollar(scale = 1e-3, suffix = "K"),
