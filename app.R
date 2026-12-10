@@ -264,6 +264,20 @@ state_polys <- map_data("state")
 # Healthcare are directly comparable (2nd-98th percentile of every county-industry wage)
 map_wage_limits <- quantile(qcew_clean$annual_avg_wkly_wage, c(0.02, 0.98))
 
+# 1e. Task 3 check against BLS's official national totals (US000 rows, private ownership own_code == 5,
+#     agglvl_code == 14). Copied by hand from https://data.bls.gov/cew/data/api/2024/a/industry/<code>.csv
+#     (codes 44_45, 51, 62) - stored as numbers so app.R never calls BLS live.
+us000_benchmark <- tibble(
+  industry_clean   = factor(unname(qcew_sectors), levels = unname(qcew_sectors)),
+  us000_emp        = c(15479194, 2904986, 22217638),
+  us000_wkly_wage  = c(809, 3355, 1243)
+)
+task3_summary <- task3_summary |>
+  left_join(us000_benchmark, by = "industry_clean") |>
+  left_join(qcew_clean |> group_by(industry_clean) |> summarise(county_emp = sum(annual_avg_emplvl)),
+            by = "industry_clean") |>
+  mutate(emp_coverage_pct = 100 * county_emp / us000_emp)
+
 # County centers for the weighted (bubble) view of Chart 2: middle of each county's outline
 county_centroids <- county_polys |>
   filter(!is.na(area_fips)) |>
@@ -378,7 +392,7 @@ ui <- dashboardPage(
         selectInput("selected_industry", "Category / Sector Filter", choices = filter_choices),
         sliderInput("min_emp", "Minimum County Employment", min = 0, max = 5000, value = 50, step = 50),
         radioButtons(
-          "pay_view", "Pay view (Charts 1-2)",
+          "pay_view", "Pay view (Charts 1-3)",
           choices = c("Unweighted: typical county" = "unweighted",
                       "Weighted: typical worker"   = "weighted")
         )
@@ -708,9 +722,10 @@ ui <- dashboardPage(
             uiOutput("chart_1_insight")
           ),
           box(
-            title = "Task 3 Summary Table (Typical County vs. Typical Worker)",
+            title = "Summary Table: Typical County vs. Typical Worker",
             status = "info", solidHeader = TRUE, width = 5,
-            tableOutput("task3_table")
+            tableOutput("task3_table"),
+            uiOutput("task3_note")
           )
         ),
 
@@ -728,21 +743,29 @@ ui <- dashboardPage(
             plotOutput("chart_2", height = 330),
             p(tags$b("Insight: "),
               "All three maps share one color scale, so colors compare directly across industries. Retail is purple almost",
-              "everywhere: most counties pay $550-$750 a week, and only expensive metros such as San Francisco and Manhattan",
-              "turn orange. Tech and Healthcare light up in orange and yellow pockets. Tech's brightest spots are hubs such as",
-              "San Mateo and Santa Clara, CA (over $9,000 a week), while much of the rural interior is gray because BLS suppresses",
-              "counties with too few tech employers to protect confidentiality. Healthcare is reported in fewer counties than",
-              "Retail (about 1,850 vs. 3,060), but it pays more than Retail in 96% of the counties that report both. In all three industries the Northeast",
-              "and West have higher county medians than the Midwest and South. Switch to the weighted view (bubble size =",
-              "workers) and Tech's workforce collapses into a few large, bright-yellow bubbles (Los Angeles, the Bay Area,",
-              "Seattle, New York), which is why the typical tech worker earns far more than the typical tech county.",
+              "everywhere: about two-thirds of retail counties pay $550-$750 a week, and only a handful reach orange, led by",
+              "San Francisco ($1,514) and Manhattan ($1,476). Tech and Healthcare light up in orange and yellow pockets.",
+              "Tech's highest-paying counties are San Mateo, CA ($12,867 a week), Crook County, OR ($9,753, home to large",
+              "data centers) and Santa Clara, CA ($9,397). Much of the",
+              "interior is gray for Tech: those counties were suppressed by BLS for confidentiality or fall below the",
+              "employment floor. Healthcare is reported in fewer counties than Retail (1,846 vs. 3,061), but it pays more than",
+              "Retail in 96% of the counties that report both. In the weighted view (bubble size = workers), Tech's biggest",
+              "bubbles are Manhattan, Los Angeles, Seattle's King County, Santa Clara and San Francisco, nearly all at the top",
+              "of the color scale: at the default 50-worker floor, 75% of tech workers are in counties paying $2,000+ a week,",
+              "though only 15% of tech counties pay that much.",
               style = "margin-top: 8px; color: #4a5568;")
           ),
           box(
-            title = "Chart 3: TODO (e.g., Calendar Heatmap or Faceted Small Multiples)",
+            title = "Chart 3: County Wages by Region (Ridgeline Plot)",
             status = "primary", solidHeader = TRUE, width = 6,
+            radioButtons(
+              "ridge_industry", NULL, inline = TRUE,
+              choices = c("Retail" = "Retail Trade",
+                          "Tech" = "Information (Tech & Media)",
+                          "Healthcare" = "Healthcare & Social Assistance")
+            ),
             plotOutput("chart_3", height = 330),
-            p(tags$b("Insight: "), "TODO: Write your plain-English insight for Chart 3.", style = "margin-top: 8px; color: #4a5568;")
+            uiOutput("chart_3_insight")
           )
         ),
 
@@ -913,28 +936,78 @@ server <- function(input, output, session) {
     names(occ_choices)[occ_choices == input$selected_occ]
   })
 
-  output$kpi_total_emp <- renderValueBox({
-    # TODO: Compute a dynamic summary KPI from your reactive filtered dataset
-    valueBox("TODO", "Active Selection KPI 1", color = "light-blue", width = NULL)
-  })
-  output$kpi_weighted_avg <- renderValueBox({
-    # TODO (Task 3): Compute your weighted average here (e.g., employment-weighted wage or workplace size)
-    valueBox("TODO", "Weighted Average (Task 3)", color = "teal", width = NULL)
-  })
-  output$kpi_unweighted_med <- renderValueBox({
-    # TODO (Task 3): Compute your unweighted geographic median here
-    valueBox("TODO", "Unweighted Median (Task 3)", color = "purple", width = NULL)
+  # --- Task 3 KPI cards (Carter): ALL workers in the 3 industries, counties above the employment floor ---
+  # Combine each county's Retail + Tech + Healthcare rows into one county-wide weekly wage,
+  # so the "typical county" counts every county once
+  county_all <- reactive({
+    county_emp_filtered() |>
+      group_by(area_fips) |>
+      summarise(emp = sum(annual_avg_emplvl), wages = sum(total_annual_wages), .groups = "drop") |>
+      mutate(wkly_wage = wages / (52 * emp))
   })
 
-  output$task3_table <- renderTable({
-    # TODO (Task 3): Group by industry/category and compute unweighted median, weighted average, and % gap
-    tibble(
-      Group = "TODO: Group by industry or category",
-      `Unweighted Median` = "TODO",
-      `Weighted Average`  = "TODO",
-      `Gap (%)`           = "TODO"
+  output$kpi_total_emp <- renderValueBox({
+    ca <- county_all()
+    valueBox(
+      label_number(accuracy = 0.1, scale_cut = cut_short_scale())(sum(ca$emp)),
+      paste0("Workers in Retail, Tech & Healthcare across ", comma(nrow(ca)), " counties"),
+      icon = icon("users"), color = "light-blue", width = NULL
     )
-  }, striped = TRUE, width = "100%")
+  })
+  output$kpi_weighted_avg <- renderValueBox({
+    ca <- county_all()
+    valueBox(
+      paste0(dollar(round(sum(ca$wages) / (52 * sum(ca$emp)))), "/wk"),
+      "Typical worker: employment-weighted average wage (all 3 industries)",
+      icon = icon("user"), color = "teal", width = NULL
+    )
+  })
+  output$kpi_unweighted_med <- renderValueBox({
+    ca <- county_all()
+    valueBox(
+      paste0(dollar(round(median(ca$wkly_wage))), "/wk"),
+      "Typical county: median county wage (all 3 industries)",
+      icon = icon("map-marker-alt"), color = "purple", width = NULL
+    )
+  })
+
+  # --- Task 3 summary table (Carter): all counties in qcew_clean (no employment floor) ---
+  output$task3_table <- renderTable({
+    task3_summary |>
+      transmute(
+        Industry          = c("Retail Trade" = "Retail", "Information (Tech & Media)" = "Tech & Media",
+                              "Healthcare & Social Assistance" = "Healthcare")[as.character(industry_clean)],
+        Counties          = comma(n_counties),
+        `County median`   = dollar(round(unweighted_median)),
+        `Worker avg`      = dollar(round(weighted_avg)),
+        Gap               = sprintf("%+.0f%%", gap_pct),
+        `BLS US000`       = dollar(us000_wkly_wage)
+      )
+  }, striped = TRUE, width = "100%", align = "lrrrrr")
+
+  output$task3_note <- renderUI({
+    t3  <- task3_summary |>
+      arrange(desc(gap_pct)) |>
+      mutate(short = c("Retail Trade" = "Retail", "Information (Tech & Media)" = "Tech",
+                       "Healthcare & Social Assistance" = "Healthcare")[as.character(industry_clean)])
+    top <- t3[1, ]
+    div(
+      style = "font-size: 12.5px; color: #4a5568; margin-top: 4px;",
+      p(tags$b("What the gap means: "),
+        sprintf("%s has by far the largest gap (%+.0f%%). Most counties have only a few modestly paid tech jobs,",
+                top$industry_clean, top$gap_pct),
+        "but most tech workers sit in a handful of big, high-paying hubs, so the typical worker earns far more than",
+        "the typical county. Retail and Healthcare are spread across the country, so their two numbers are close."),
+      p(tags$b("US000 check: "),
+        "Our county-summed weighted averages land within about 1% of BLS's official national (US000) weekly wage",
+        sprintf("(ours vs. BLS: %s). Our counties cover %s of BLS's national jobs.",
+                paste0(t3$short, " ", dollar(round(t3$weighted_avg)), " vs. ", dollar(t3$us000_wkly_wage), collapse = "; "),
+                paste0(t3$short, " ", sprintf("%.0f%%", t3$emp_coverage_pct), collapse = ", ")),
+        "The difference comes from small counties that BLS suppresses for confidentiality: they are left out of",
+        "bls_qcew_county.csv but included in the national total. Tech loses the most (about 13% of its jobs),",
+        "because many counties have too few tech employers to publish.")
+    )
+  })
 
   # TODO: Replace each placeholder_plot(...) below with your real ggplot2 charts!
   # --- CHART 1 (Carter): Violin + boxplot ------------------------------------
@@ -957,7 +1030,6 @@ server <- function(input, output, session) {
     d <- d |> left_join(select(marks, industry_clean, axis_lab), by = "industry_clean")
     lab_levels <- marks$axis_lab[order(marks$industry_clean)]
     d$axis_lab     <- factor(d$axis_lab, levels = rev(lab_levels))
-    d$selected     <- d$industry_clean == input$selected_industry
 
     # Unweighted: every county counts once. Weighted: every county counts once per worker.
     d$w <- if (weighted) d$annual_avg_emplvl else 1
@@ -971,14 +1043,14 @@ server <- function(input, output, session) {
              p75 = map_dbl(q, 4), p90 = map_dbl(q, 5))
 
     ggplot(d, aes(x = annual_avg_wkly_wage, y = axis_lab)) +
-      geom_violin(aes(fill = selected, weight = w), color = NA, alpha = 0.55, scale = "width", width = 0.85,
+      # Same plain fill for every industry (no highlighting)
+      geom_violin(aes(weight = w), fill = "#2563eb", color = NA, alpha = 0.55, scale = "width", width = 0.85,
                   adjust = if (weighted) 1.5 else 1, quantiles = NULL) +
       geom_boxplot(
         data = box, stat = "identity", orientation = "y", width = 0.12,
         aes(y = axis_lab, xmin = p10, xlower = p25, xmiddle = p50, xupper = p75, xmax = p90),
         inherit.aes = FALSE, fill = "white", color = "#334155", linewidth = 0.4
       ) +
-      scale_fill_manual(values = c(`TRUE` = "#2563eb", `FALSE` = "#cbd5e1"), guide = "none") +
       # Same x-axis in both views so the shift is easy to see; extra room on the right for Tech's long tail
       scale_x_log10(labels = label_dollar(accuracy = 1), breaks = c(250, 500, 1000, 2000, 4000, 8000),
                     expand = expansion(mult = c(0.02, 0.06))) +
@@ -996,28 +1068,63 @@ server <- function(input, output, session) {
       theme_bls(11)
   }, res = 96)
 
-  # Chart 1 insight: numbers recomputed from the same filtered counties as the chart
+  # Chart 1 insight: describes the distributions on the chart; every number is computed
+  # from the same counties, weights and view as the chart itself
   output$chart_1_insight <- renderUI({
-    m <- county_emp_filtered() |>
+    weighted <- input$pay_view == "weighted"
+    d <- county_emp_filtered()
+    req(nrow(d) > 0)
+    d$w <- if (weighted) d$annual_avg_emplvl else 1
+    short <- c("Retail Trade" = "Retail", "Information (Tech & Media)" = "Tech",
+               "Healthcare & Social Assistance" = "Healthcare")
+
+    st <- d |>
       group_by(industry_clean) |>
-      summarise(med = median(annual_avg_wkly_wage),
-                wavg = sum(total_annual_wages) / (52 * sum(annual_avg_emplvl)), .groups = "drop") |>
-      mutate(gap = 100 * (wavg / med - 1)) |>
-      arrange(desc(gap))
-    top <- m[1, ]; low <- m[nrow(m), ]
-    p(tags$b("Insight: "),
-      sprintf("%s has the biggest gap between the typical county (%s/week) and the typical worker (%s/week): %+.0f%%.",
-              top$industry_clean, dollar(round(top$med)), dollar(round(top$wavg)), top$gap),
-      "The typical worker's pay sits far out in the violin's right tail, meaning most tech workers are clustered in a",
-      "handful of large, high-paying counties (Silicon Valley, Seattle, New York) rather than spread across the country.",
-      sprintf("%s is the most evenly spread (gap %+.0f%%): where most counties pay is close to what most workers earn.",
-              low$industry_clean, low$gap),
-      if (input$pay_view == "weighted")
-        "In this weighted view each county counts once per worker, so big, high-paying counties dominate and the Tech violin shifts sharply right."
-      else
-        "In this unweighted view each county counts once, no matter how many people work there. Switch to the weighted view to see the typical worker.",
-      "Wages are on a log scale because a few counties pay over 10x the median.",
-      style = "margin-top: 8px; color: #4a5568;")
+      summarise(p10 = wtd_quantile(annual_avg_wkly_wage, w, 0.10),
+                p50 = wtd_quantile(annual_avg_wkly_wage, w, 0.50),
+                p90 = wtd_quantile(annual_avg_wkly_wage, w, 0.90), .groups = "drop") |>
+      mutate(name = short[as.character(industry_clean)], ratio = p90 / p10) |>
+      arrange(p50)
+    widest <- st |> slice_max(ratio, n = 1)
+    tech   <- filter(d, industry_clean == "Information (Tech & Media)")
+    retail <- filter(d, industry_clean == "Retail Trade")
+    top    <- tech |> slice_max(annual_avg_wkly_wage, n = 1)
+
+    # Names for the counties at the top of the tech distribution (QCEW has codes only)
+    county_names <- c("06081" = "San Mateo County, CA", "41013" = "Crook County, OR",
+                      "06085" = "Santa Clara County, CA", "06075" = "San Francisco, CA", "53033" = "King County, WA")
+    top_name <- if (top$area_fips %in% names(county_names)) county_names[[top$area_fips]]
+                else paste0("a county in ", top$state_abbr, " (FIPS ", top$area_fips, ")")
+
+    medians <- paste0(st$name, " ", dollar(round(st$p50)), collapse = ", ")
+    spreads <- paste0(st$name, " ", sprintf("%.1fx", st$ratio), collapse = ", ")
+
+    if (weighted) {
+      hi_pay <- 100 * sum(tech$annual_avg_emplvl[tech$annual_avg_wkly_wage >= 2000]) / sum(tech$annual_avg_emplvl)
+      hi_cty <- 100 * mean(tech$annual_avg_wkly_wage >= 2000)
+      p(tags$b("Insight: "),
+        "Each violin now shows where an industry's workers are paid, with every county counted once per worker.",
+        sprintf("The typical worker's weekly wage (box line) is %s.", medians),
+        sprintf("Tech shifts right far more than the others: %.0f%% of tech workers are in counties paying $2,000+ a week,",
+                hi_pay),
+        sprintf("even though only %.0f%% of tech counties pay that much, because tech jobs pile up in a few large, high-paying counties.",
+                hi_cty),
+        sprintf("Spread from the 10th to the 90th percentile worker: %s.", spreads),
+        style = "margin-top: 8px; color: #4a5568;")
+    } else {
+      above_retail <- 100 * mean(tech$annual_avg_wkly_wage > median(retail$annual_avg_wkly_wage))
+      p(tags$b("Insight: "),
+        "Each violin shows how county weekly wages are spread within an industry, with every county counted once.",
+        sprintf("The median county (box line) pays %s a week.", medians),
+        sprintf("How many times more the 90th-percentile county pays than the 10th: %s, so %s is the most unequal.",
+                spreads, widest$name),
+        sprintf("Tech's long right tail runs to %s at %s a week, %.1fx the median tech county.",
+                top_name, dollar(top$annual_avg_wkly_wage),
+                top$annual_avg_wkly_wage / median(tech$annual_avg_wkly_wage)),
+        sprintf("Tech and Retail barely overlap: %.0f%% of tech counties pay more than the median retail county.", above_retail),
+        "Wages are on a log scale so the long tech tail doesn't squash the other two.",
+        style = "margin-top: 8px; color: #4a5568;")
+    }
   })
 
   # --- CHART 2 (Carter): County choropleth of weekly wages ------------------
@@ -1100,7 +1207,136 @@ server <- function(input, output, session) {
         plot.margin     = margin(8, 8, 8, 8)
       )
   }, res = 96)
-  output$chart_3 <- renderPlot({ placeholder_plot("TODO: Add Chart 3 (e.g., Calendar Heatmap or Faceted Small Multiples)") }, res = 96)
+  # --- CHART 3 (Carter): Ridgeline of county wages by region -----------------
+  # Own industry buttons (like Chart 2) + the sidebar pay-view switch and employment floor.
+  # Fixed region order (top to bottom) so rows don't jump when switching views or industries.
+  region_order <- c("Midwest", "South", "West", "Northeast")   # bottom -> top
+
+  ridge_data <- reactive({
+    req(input$ridge_industry, input$pay_view)
+    d <- county_emp_filtered() |> filter(industry_clean == input$ridge_industry)
+    weighted <- input$pay_view == "weighted"
+    d$w <- if (weighted) d$annual_avg_emplvl else 1   # weighted: each county counts once per worker
+
+    stats <- d |>
+      group_by(region) |>
+      summarise(n = n(), workers = sum(annual_avg_emplvl),
+                med = wtd_quantile(annual_avg_wkly_wage, w, 0.5), .groups = "drop") |>
+      mutate(
+        region_lab = paste0(region, "\n(",
+                            if (weighted) paste0(label_number(accuracy = 0.1, scale_cut = cut_short_scale())(workers), " workers")
+                            else paste0(comma(n), " counties"), ")"),
+        region = factor(region, levels = region_order)
+      ) |>
+      arrange(region) |>
+      mutate(region_lab = factor(region_lab, levels = region_lab))
+
+    # (Weighted) density of log10(wage) per region, tapering off just past that region's own data.
+    # geom_density_ridges() can't use weights, so the curves are computed here and drawn with geom_ridgeline().
+    dens <- d |>
+      group_by(region) |>
+      filter(n() >= 5) |>
+      reframe({
+        lx <- log10(annual_avg_wkly_wage)
+        bw <- bw.nrd0(lx)
+        ax <- log10(range(qcew_clean$annual_avg_wkly_wage))          # shared x-axis range
+        dd <- density(lx, weights = w / sum(w), bw = bw, n = 400,
+                      from = max(min(lx) - 2 * bw, ax[1]), to = min(max(lx) + 2 * bw, ax[2]))
+        tibble(x = 10^dd$x, h = dd$y)
+      }) |>
+      mutate(region = factor(region, levels = region_order)) |>
+      left_join(select(stats, region, region_lab, med), by = "region")
+
+    list(d = d, stats = stats, dens = dens, weighted = weighted)
+  })
+
+  output$chart_3 <- renderPlot({
+    rd <- ridge_data()
+    validate(need(all(rd$stats$n >= 5), "Too few counties in a region for this employment floor - lower the slider."))
+    weighted <- rd$weighted
+
+    # Scale heights so the tallest ridge just fills its row (no overlap, so median lines stay inside their ridge)
+    hmax <- max(rd$dens$h)
+    dens <- rd$dens |> mutate(height = 0.92 * h / hmax)
+    meds <- dens |>
+      group_by(region_lab) |>
+      summarise(med = first(med), height = approx(x, height, xout = first(med))$y, .groups = "drop")
+
+    ggplot(dens, aes(x = x, y = region_lab)) +
+      ggridges::geom_ridgeline(aes(height = height, group = region_lab),
+                               fill = "#93c5fd", alpha = 0.85, color = "white", linewidth = 0.4) +
+      # Median line inside each ridge (weighted median in the weighted view)
+      geom_segment(data = meds, aes(x = med, xend = med, y = as.numeric(region_lab),
+                                    yend = as.numeric(region_lab) + height),
+                   color = "#1e293b", linewidth = 0.6) +
+      # Same x-axis for every industry and both views, so ridges compare directly
+      scale_x_log10(labels = label_dollar(accuracy = 1), breaks = c(250, 500, 1000, 2000, 4000, 8000),
+                    limits = range(qcew_clean$annual_avg_wkly_wage),
+                    expand = expansion(mult = c(0.02, 0.04))) +
+      scale_y_discrete(expand = expansion(add = c(0.25, 0.95))) +
+      labs(
+        title    = paste0("Weekly wages by region, 2024: ",
+                          c("Retail Trade" = "Retail", "Information (Tech & Media)" = "Tech & Media",
+                            "Healthcare & Social Assistance" = "Healthcare")[[input$ridge_industry]]),
+        subtitle = paste0(if (weighted) "Typical worker: weighted by workers; line = weighted median.\n"
+                          else "Typical county: each county counts once; line = median county.\n",
+                          "Counties with ", comma(input$min_emp), "+ workers. Same x-axis for all 3 industries."),
+        x = if (weighted) "Weekly wage, weighted by workers (USD, log scale)"
+            else "Average weekly wage per county (USD, log scale)",
+        y = NULL,
+        caption = "Source: U.S. Bureau of Labor Statistics, QCEW 2024 (private)."
+      ) +
+      theme_bls(11) +
+      theme(panel.grid.major.y = element_blank())
+  }, res = 96)
+
+  output$chart_3_insight <- renderUI({
+    rd <- ridge_data()
+    rs <- rd$stats |> arrange(med)
+    req(nrow(rs) >= 2)
+    hi <- rs[nrow(rs), ]; lo <- rs[1, ]
+    who <- if (rd$weighted) "typical worker" else "median county"
+    # Regional gap in the other view, for comparison
+    other_gap <- rd$d |>
+      mutate(w2 = if (rd$weighted) 1 else annual_avg_emplvl) |>
+      group_by(region) |>
+      summarise(med = wtd_quantile(annual_avg_wkly_wage, w2, 0.5), .groups = "drop") |>
+      summarise(gap = 100 * (max(med) / min(med) - 1)) |>
+      pull(gap)
+    this_gap <- 100 * (hi$med / lo$med - 1)
+
+    # Is it true, for the current employment floor, that in every industry both the Northeast and the West
+    # have a higher median county wage than both the Midwest and the South?
+    coasts_ahead <- county_emp_filtered() |>
+      group_by(industry_clean, region) |>
+      summarise(med = median(annual_avg_wkly_wage), .groups = "drop") |>
+      group_by(industry_clean) |>
+      summarise(ok = min(med[region %in% c("Northeast", "West")]) > max(med[region %in% c("Midwest", "South")])) |>
+      pull(ok) |> all()
+
+    p(tags$b("Insight: "),
+      sprintf("For %s, the %s's %s earns the most (%s/week) and the %s's %s the least (%s/week), a gap of %.0f%%.",
+              input$ridge_industry, as.character(hi$region), who, dollar(round(hi$med)),
+              as.character(lo$region), who, dollar(round(lo$med)), this_gap),
+      if (rd$weighted)
+        sprintf("Weighting moves the regional gap from %.0f%% (typical county) to %.0f%% (typical worker): %s",
+                other_gap, this_gap,
+                if (abs(this_gap - other_gap) < 5)
+                  "almost no change, so big and small counties show the same regional pattern."
+                else if (this_gap > other_gap)
+                  "the big, high-paying hubs pull their region's workers further ahead, so where a worker lives matters more than the county map suggests."
+                else
+                  "large counties pay similarly in every region, so most of the county-level regional difference comes from smaller counties.")
+      else if (coasts_ahead)
+        paste("In the typical-county view the Northeast and West sit to the right of the Midwest and South in all three",
+              "industries, likely reflecting their higher living costs. Switch to the weighted view to see the typical worker.")
+      else
+        "Switch to the weighted view to see the same regions from the typical worker's point of view.",
+      "Because the x-axis is the same for every industry, ridge widths compare directly: Tech's ridges are the",
+      "widest in every region, while Retail's and Healthcare's are narrower, so a county's tech pay depends more on",
+      "whether it hosts a tech hub than on its region.",
+      style = "margin-top: 8px; color: #4a5568;")
+  })
 
   # --- CHART 4 (Nam): Bubble - location quotient vs. median pay ----------------
   output$chart_4 <- renderPlot({
