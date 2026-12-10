@@ -180,12 +180,18 @@ if (!exists("msa_clean")) {
   metro_detail <- filter(metro_raw, o_group == "detailed")
   metro_floor <- filter(metro_detail, tot_emp >= MIN_MSA_EMP)
   oews_nat_clean <- read_csv("data/bls_oews_national.csv", show_col_types = FALSE) |>
-    filter(o_group == "detailed")
+    filter(o_group == "detailed") |>
+    select(occ_code, occ_title, tot_emp, a_median, a_pct10, a_pct90)
   msa_clean <- metro_floor |>
     drop_na(loc_quotient, a_median) |>
     left_join(select(oews_nat_clean, occ_code, a_median_nat = a_median), by = "occ_code",
               relationship = "many-to-one") |>
-    mutate(premium_pct = 100 * (a_median / a_median_nat - 1))
+    mutate(
+      metro_short = if_else(str_detect(area_title, ","),
+                            str_c(str_extract(area_title, "^[^,-]+"), ", ", prim_state),
+                            area_title),
+      premium_pct = 100 * (a_median - a_median_nat) / a_median_nat
+    )
   msa_audit <- tibble(Step = c("Raw metro rows", "Detailed occupations", "Employment floor",
                                "Reported location quotient and median pay"),
                       Rows = c(nrow(metro_raw), nrow(metro_detail), nrow(metro_floor), nrow(msa_clean)))
